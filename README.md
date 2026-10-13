@@ -204,6 +204,34 @@ Pillow is an optional extra, imported only when a notification is built, so the 
 promise holds for anyone who does not want pictures in their notifications. On Debian it is
 `python3-pil`.
 
+### Monitoring
+
+A camera that stops working is invisible by default. No uploads arrive, so no notifications
+are sent, and no notifications is exactly what a quiet week looks like. Two different failures
+hide this way, and both have happened here:
+
+- **The camera stops answering** — power, WiFi, hardware, or a DHCP lease that moved it.
+- **The camera answers but records nothing** — a `FileFormat` other than `jpg` disables
+  uploading silently, and event settings sometimes need the event toggled off and on before
+  the camera's scheduler reloads them. Both are described below.
+
+`HEALTH_INTERVAL` seconds apart, the camera is asked for a single parameter. That costs 24
+bytes and a tenth of a second, against 17 kB and five seconds for the full list, and the reply
+carries the model name — so it also catches an impostor, which matters because DHCP really
+does hand a camera's old address to other devices. If the camera answers but nothing has
+arrived for `UPLOAD_SILENCE` seconds, that is reported as its own failure.
+
+Alarms go to ntfy with high priority, and recovery is reported too, so a problem that fixes
+itself does not leave you wondering. Only changes of state are sent: a camera down for a week
+produces one notification, not a hundred and sixty-eight.
+
+The 24-hour default for `UPLOAD_SILENCE` comes from measurement rather than taste. Over 31
+days and 11 278 uploads on a camera watching a front door, the longest normal silence was 17.9
+hours; alarming at 3 hours would have cried wolf 54 times, at 12 hours 15 times, and at 24
+hours never. A camera watching somewhere busier can afford a much lower value.
+
+Set `HEALTH_INTERVAL=0` to turn all of this off, and no extra connections are made.
+
 ## Things worth knowing about this hardware
 
 **Connections to the camera can take 35 or 67 seconds.** Firmware 4.x runs Linux 2.6.23

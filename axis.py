@@ -58,6 +58,13 @@ NOTIFY_COOLDOWN = int(os.environ.get("NOTIFY_COOLDOWN", "600"))  # seconds; 0 se
 # Retention. Nothing is ever deleted unless this is set, so upgrading to a newer version of
 # this file never starts throwing away somebody's recordings on its own.
 RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "0"))  # 0 keeps everything
+# Monitoring. A camera that simply stops looks exactly like a quiet week, because the
+# absence of notifications is indistinguishable from nothing happening.
+HEALTH_INTERVAL = int(os.environ.get("HEALTH_INTERVAL", "3600"))  # seconds; 0 disables
+# Measured over 31 days on a camera watching a front door: the longest normal silence was
+# 17.9 h, and 24 h would have produced no false alarms at all. Below ~18 h it starts crying
+# wolf about quiet Saturdays.
+UPLOAD_SILENCE = int(os.environ.get("UPLOAD_SILENCE", "86400"))  # seconds without uploads
 
 if not HOST:
     sys.exit("AXIS_HOST is not set. Example: AXIS_HOST=192.0.2.10 python3 axis.py")
@@ -485,6 +492,30 @@ def event_attachment(paths):
     return buf.getvalue(), "motion.gif", "image/gif"
 
 
+def ntfy(title, message, tags="", priority="", blob=None, filename=None, ctype=None):
+    """PUT one message to ntfy, returning whether it was accepted.
+
+    Shared by the motion notification and the health alarms, so there is a single place that
+    knows about the headers, the token and what a failure looks like."""
+    if not NTFY_URL:
+        return False
+    headers = {"Title": title, "Message": message, "Click": ui_url()}
+    if tags:
+        headers["Tags"] = tags
+    if priority:
+        headers["Priority"] = priority
+    if filename:
+        headers["Filename"] = filename
+        headers["Content-Type"] = ctype
+    if NTFY_TOKEN:
+        headers["Authorization"] = f"Bearer {NTFY_TOKEN}"
+    r = requests.put(NTFY_URL, data=blob or b"", headers=headers, timeout=30)
+    if r.status_code != 200:
+        print("ntfy returned HTTP", r.status_code, r.text.strip()[:200])
+        return False
+    return True
+
+
 def send_notification():
     """Push one notification for the event that has just ended.
 
@@ -504,20 +535,120 @@ def send_notification():
         paths = [os.path.join(UPLOAD_DIR, name) for _, name, _ in event]
         blob, filename, ctype = event_attachment(paths)
         seconds = int((event[-1][0] - event[0][0]).total_seconds())
-        headers = {"Title": f"Motion at {event[0][0]:%H:%M}",
-                   "Message": f"{len(event)} images over {seconds} s",
-                   "Tags": "camera", "Click": ui_url(),
-                   "Filename": filename, "Content-Type": ctype}
-        if NTFY_TOKEN:
-            headers["Authorization"] = f"Bearer {NTFY_TOKEN}"
-        r = requests.put(NTFY_URL, data=blob, headers=headers, timeout=30)
-        if r.status_code != 200:
-            print("ntfy returned HTTP", r.status_code, r.text.strip()[:200])
+        if not ntfy(f"Motion at {event[0][0]:%H:%M}",
+                    f"{len(event)} images over {seconds} s",
+                    tags="camera", blob=blob, filename=filename, ctype=ctype):
             return  # leave _last_notify alone, so the next event tries again
         _last_notify = time.time()
         print(f"notified: {len(event)} images, {len(blob)} bytes as {filename}")
     except Exception as e:  # deliberately broad; see the docstring
         print("notification failed:", type(e).__name__, e)
+
+
+# ---------------------------------------------------------------------------- monitoring
+
+_health = "ok"  # "ok" | "unreachable" | "silent"
+_health_reported = False  # has the first check said anything yet
+
+
+def camera_answers():
+    """(model, None) when the camera answers, (None, reason) when it does not.
+
+    Asks for one parameter rather than the whole list: 24 bytes and a tenth of a second
+    against 17 kB and five seconds. The reply carries the model name, which makes this an
+    identity check as well as a liveness check — when DHCP hands the camera's old address to
+    some other device, that device will answer something, but not a model number. That is
+    exactly what happened to .51 here."""
+    try:
+        text = cam.param({"action": "list", "group": "root.Brand.ProdNbr"})
+    except (CameraError, requests.RequestException) as e:
+        return None, type(e).__name__
+    if "root.Brand.ProdNbr=" not in text:
+        return None, "something answered but it is not an AXIS camera"
+    return text.split("=", 1)[1].strip(), None
+
+
+def last_upload_age():
+    """Seconds since the newest upload, or None when there are none.
+
+    Deliberately received_time() and not capture_time(). capture_time() prefers the camera's
+    own stamp, which is in the camera's local time: here that is UTC+2 against a UTC host, so
+    subtracting it from now() gave an age of minus 1.7 hours. The receive prefix is written by
+    this program from this clock, so it is the only half of the name that can be compared
+    against now() at all. Recordings wants the shutter time; this wants elapsed time."""
+    newest = None
+    for e in os.scandir(UPLOAD_DIR):
+        try:
+            if not e.is_file(follow_symlinks=False) or not _UPLOAD_NAME.match(e.name):
+                continue
+        except OSError:
+            continue
+        t = received_time(e.name)
+        if t and (newest is None or t > newest):
+            newest = t
+    if newest is None:
+        return None
+    return (datetime.datetime.now() - newest).total_seconds()
+
+
+def check_camera_health():
+    """Resolve one of three states and notify only when it changes.
+
+    A camera that is down for a week should produce one notification, not one per hour, and
+    coming back has to be said too — otherwise there is no way to learn that it sorted itself
+    out. Hence the state is remembered and only transitions are reported."""
+    global _health, _health_reported
+    model, why = camera_answers()
+    if model is None:
+        state = "unreachable"
+        title = "Camera is not answering"
+        message = (f"No reply from {HOST}: {why}. Nothing is being recorded. Check that the "
+                   f"camera has power and that {HOST} is still its address.")
+    else:
+        age = last_upload_age()
+        if age is not None and age > UPLOAD_SILENCE:
+            state = "silent"
+            title = "Camera is up but not recording"
+            message = (f"{model} at {HOST} answers, but nothing has been uploaded for "
+                       f"{age / 3600:.0f} h. Check that the event is enabled and that "
+                       f"FileFormat is jpg — anything else disables uploading silently.")
+        else:
+            state = "ok"
+            title = "Camera is back"
+            message = f"{model} at {HOST} is answering again."
+    if _health_reported and state == _health:
+        return
+    was, _health = _health, state
+    if not _health_reported:
+        # Say something once after start even when all is well, so the journal shows that
+        # monitoring is actually running. Silence is the normal output of this function, and
+        # silence is indistinguishable from a thread that died.
+        _health_reported = True
+        if state == "ok":
+            print(f"camera health: {model} at {HOST} is answering, "
+                  f"last upload {last_upload_age() or 0:.0f} s ago")
+            return
+    if state == "ok":
+        print(f"camera recovered from {was}: {model} at {HOST}")
+        ntfy(title, message, tags="white_check_mark", priority="default")
+    else:
+        print(f"WARNING: {title.lower()} ({was} -> {state}): {message}")
+        ntfy(title, message, tags="rotating_light", priority="high")
+
+
+def monitor_camera():
+    """Sleeps before the first check on purpose: at startup the upload directory may be empty
+    and the camera may be mid-handshake, and an alarm half a minute after a restart is noise.
+
+    One connection an hour. Worth knowing that Camera.lock serialises camera access and that
+    roughly every second connection to this hardware stalls for up to 67 s, so a check can
+    occasionally delay live video. That is the camera's bug, not this thread's."""
+    while True:
+        time.sleep(HEALTH_INTERVAL)
+        try:
+            check_camera_health()
+        except Exception as e:  # this thread must outlive any single failure
+            print("health check failed:", type(e).__name__, e)
 
 
 # ------------------------------------------------------------------------------- state
@@ -1300,5 +1431,7 @@ setInterval(()=>{if(cur==='recordings'&&evOffset===0&&!play&&evSel<0)loadUploads
 upload_server = UploadServer(("0.0.0.0", UPLOAD_PORT), UploadHandler)
 threading.Thread(target=upload_server.serve_forever, daemon=True).start()
 threading.Thread(target=prune_periodically, daemon=True).start()
+if HEALTH_INTERVAL > 0:
+    threading.Thread(target=monitor_camera, daemon=True).start()
 print(f"upload receiver on :{UPLOAD_PORT}, web interface on :{PORT}")
 app.run(host="0.0.0.0", port=PORT, threaded=True)
