@@ -230,6 +230,13 @@ days and 11 278 uploads on a camera watching a front door, the longest normal si
 hours; alarming at 3 hours would have cried wolf 54 times, at 12 hours 15 times, and at 24
 hours never. A camera watching somewhere busier can afford a much lower value.
 
+A check against a camera that has gone away takes about four and a half minutes to fail:
+the connect timeout is deliberately long because this hardware legitimately stalls for 67
+seconds, and `Camera` retries once. So an alarm arrives up to roughly `HEALTH_INTERVAL` plus
+five minutes after the camera dies, and while that check is outstanding it holds the camera
+lock, which will delay live video. Both are consequences of the camera's own behaviour rather
+than of the monitoring, and neither matters much when the camera is already dead.
+
 Set `HEALTH_INTERVAL=0` to turn all of this off, and no extra connections are made.
 
 ## Things worth knowing about this hardware

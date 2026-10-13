@@ -640,9 +640,12 @@ def monitor_camera():
     """Sleeps before the first check on purpose: at startup the upload directory may be empty
     and the camera may be mid-handshake, and an alarm half a minute after a restart is noise.
 
-    One connection an hour. Worth knowing that Camera.lock serialises camera access and that
-    roughly every second connection to this hardware stalls for up to 67 s, so a check can
-    occasionally delay live video. That is the camera's bug, not this thread's."""
+    One connection an hour. Two things worth knowing, both inherited from the camera rather
+    than introduced here: Camera.lock serialises camera access, and a check against a camera
+    that has gone away takes about 260 s to fail, because the connect timeout has to tolerate
+    this hardware's legitimate 67 s stalls and _request retries once. So a dead camera is
+    reported roughly HEALTH_INTERVAL plus four minutes after it dies, and that check holds the
+    lock while it waits."""
     while True:
         time.sleep(HEALTH_INTERVAL)
         try:
